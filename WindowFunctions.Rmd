@@ -1,0 +1,119 @@
+---
+title: "Window Functions Report"
+author: "Your Name"
+date: "`r Sys.Date()`"
+output:
+  html_document: default
+  # pdf_document: default   # uncomment after installing tinytex if PDF is required
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo=TRUE, message=FALSE, warning=FALSE)
+library(tidyquant); library(quantmod)
+library(dplyr); library(tidyr); library(janitor)
+library(lubridate); library(slider)
+library(ggplot2); library(knitr); library(readr); library(stringr)
+```
+
+## 1) Get or generate a multi-item time series (since 2022-01-01)
+
+```{r}
+symbols <- c("AAPL","MSFT","BTC-USD")   # you can change these
+start_date <- as.Date("2022-01-01")
+end_date   <- Sys.Date()
+
+# Helper: simulate prices if download is blocked
+simulate_prices <- function(symbols, start_date, end_date, seed=123){
+  set.seed(seed)
+  dates <- seq.Date(start_date, end_date, by="day")
+  dates <- dates[weekdays(dates) %in% c("Monday","Tuesday","Wednesday","Thursday","Friday")]
+  sim <- lapply(symbols, function(sym){
+    n <- length(dates)
+    # random walk with mild drift
+    ret <- rnorm(n, mean = 0.0005, sd = 0.02)
+    price <- 100 * cumprod(1 + ret)
+    tibble(symbol = sym, date = dates, price = round(price, 2))
+  })
+  bind_rows(sim)
+}
+
+# Try real data via tidyquant; if it fails, fall back to simulation
+prices <- tryCatch({
+  tq_get(symbols, from = start_date, to = end_date) |>
+    clean_names() |>
+    mutate(price = coalesce(adjusted, close)) |>
+    select(symbol, date, price) |>
+    filter(!is.na(price))
+}, error = function(e) {
+  message("Download failed; using simulated prices.")
+  simulate_prices(symbols, start_date, end_date)
+})
+
+# Keep trading days and remove any dupes
+prices <- prices |>
+  filter(weekdays(date) %in% c("Monday","Tuesday","Wednesday","Thursday","Friday")) |>
+  arrange(symbol, date) |>
+  distinct(symbol, date, .keep_all = TRUE)
+
+knitr::kable(head(prices, 10), caption = "Sample of input price series")
+```
+
+## 2) Window functions in dplyr
+Goal: **YTD average** and **6-day moving average** for each item.
+
+```{r}
+results <- prices |>
+  mutate(year = year(date)) |>
+  group_by(symbol, year) |>
+  arrange(date, .by_group = TRUE) |>
+  # YTD average resets each January 1
+  mutate(ytd_avg = cummean(price)) |>
+  ungroup() |>
+  group_by(symbol) |>
+  arrange(date, .by_group = TRUE) |>
+  # 6-day moving average, complete=TRUE requires full 6 obs to compute
+  mutate(ma6 = slide_dbl(price, mean, .before = 5, .complete = TRUE)) |>
+  ungroup()
+
+knitr::kable(head(results, 12), digits = 3, caption = "Window function results (first rows)")
+```
+
+## 3) Visualize: price and 6-day MA (faceted by symbol)
+
+```{r, fig.width=8, fig.height=5}
+p <- ggplot(results, aes(x = date)) +
+  geom_line(aes(y = price), linewidth = 0.4, alpha = 0.6) +
+  geom_line(aes(y = ma6), linewidth = 0.8) +
+  facet_wrap(~ symbol, scales = "free_y", ncol = 1) +
+  labs(title = "Price and 6-Day Moving Average",
+       x = "Date", y = "Price (or Simulated Price)")
+p
+ggsave("window_ma6_plot.png", p, width = 8, height = 6, dpi = 300)
+```
+
+## 4) Useful YTD summary table (current year only)
+
+```{r}
+current_year <- year(Sys.Date())
+ytd_summary <- results |>
+  filter(year == current_year) |>
+  group_by(symbol) |>
+  summarise(
+    start = min(date),
+    last  = max(date),
+    last_price = last(price),
+    last_ytd_avg = last(ytd_avg),
+    .groups = "drop"
+  ) |>
+  arrange(desc(last_price))
+
+knitr::kable(ytd_summary, digits = 3,
+             caption = paste("YTD summary for", current_year))
+```
+
+## 5) Save results for submission
+```{r}
+write_csv(results, "window_results.csv")
+list.files(pattern = "(WindowFunctions\\.Rmd|html|pdf|window_results\\.csv|window_ma6_plot\\.png)$")
+```
+
